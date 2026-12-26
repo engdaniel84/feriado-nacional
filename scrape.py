@@ -42,10 +42,14 @@ def default_sources():
     s = [{"type": "obriens"}]
     s.append({"store": "SuperValu", "cat": "beer",
               "url": "https://shop.supervalu.ie/sm/delivery/rsid/5550/beer-offers", "pages": 1})
+    s.append({"store": "SuperValu", "cat": "spirit",
+              "url": "https://shop.supervalu.ie/sm/delivery/rsid/5550/spirit-offers", "pages": 1})
     for cat, qs in QUERIES.items():
         for q in qs:
             s.append({"store": "SuperValu", "cat": cat, "url": SV.format(q), "pages": 1})
             s.append({"store": "Dunnes", "cat": cat, "url": DN.format(q), "pages": 1})
+    for q in ("whisky", "irish whiskey"):
+        s.append({"store": "SuperValu", "cat": "spirit", "url": SV.format(q), "pages": 1})
     s.append({"store": "Tesco", "cat": "beer", "url": TESCO_SHELF + "lager", "pages": 12})
     s.append({"store": "Tesco", "cat": "beer", "url": TESCO_SHELF + "craft-beer", "pages": 6})
     s.append({"store": "Tesco", "cat": "beer", "url": TESCO_SHELF + "all", "pages": 15})
@@ -53,6 +57,12 @@ def default_sources():
         if cat != "beer":
             for q in qs:
                 s.append({"store": "Tesco", "cat": cat, "url": TC.format(q), "pages": 3})
+    ALDI = "https://www.aldi.ie/products/"
+    s.append({"store": "Aldi", "cat": "beer", "url": ALDI + "alcohol/beers-ciders/k/1588161416978080001", "pages": 10})
+    s.append({"store": "Aldi", "cat": "spirit", "url": ALDI + "alcohol/spirits-liqueurs/k/1588161416978080002", "pages": 8})
+    for slug, code in [("poultry", "004"), ("beef", "005"), ("lamb", "008"), ("pork-ham", "006"), ("bacon-sausages", "007")]:
+        s.append({"store": "Aldi", "cat": "meat", "pages": 6,
+                  "url": f"{ALDI}fresh-food/{slug}/k/1588161416978075{code}"})
     s.append({"store": "Carry Out", "cat": "beer",
               "url": "https://www.carryout.ie/c/beer-and-cider-offers/84", "pages": 3})
     return s
@@ -67,7 +77,10 @@ SPIRIT_RE = re.compile(
     r"southern comfort",
     re.I,
 )
-NOT_BEER_RE = re.compile(r"ginger|tonic|\bcola\b|lemonade|juice|squash|\bwater\b", re.I)
+NOT_BEER_RE = re.compile(
+    r"ginger|tonic|\bcola\b|lemonade|juice|squash|\bwater\b|cider|bulmers|magners|strongbow|orchard thieves|kopparberg|rekorderlig",
+    re.I,
+)
 JUNK_RE = re.compile(
     r"^(open product description|save\b|only\b|add\b|age restricted|was\b|view\b|out of stock|"
     r"sponsored|clubcard|offer|multibuy|buy\b|from\b|reviews?\b|write a review|alcohol can only|"
@@ -136,6 +149,110 @@ def parse_shop_text(store, text, cat):
         name = re.sub(r"(?i)open product description", "", line).strip()
     return out
 
+
+ALDI_RE = re.compile(r"\(\s*€\s?(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*(KG|G|L|LTR|ML|CL)\s*\)", re.I)
+ALDI_TO_BASE = {"kg": ("kg", 1.0), "g": ("kg", 0.001), "l": ("L", 1.0), "ltr": ("L", 1.0), "ml": ("L", 0.001), "cl": ("L", 0.01)}
+
+
+def _drop_repeat(words):
+    """O Aldi repete o título no cartão ('Ginger NATURE'S PICK Ginger 125 g'): tira a repetição do começo."""
+    low = [w.lower() for w in words]
+    for k in range(min(5, len(words) - 1), 0, -1):
+        for i in range(k, len(words) - k + 1):
+            if low[i:i + k] == low[:k]:
+                words = words[k:]
+                low = low[k:]
+                break
+        else:
+            continue
+        break
+    if len(words) > 1 and words[0].lower() == words[1].lower():   # 'IRISH Irish Beef Mince'
+        words = words[1:]
+    return words
+
+
+def aldi_price(tail):
+    """Preço atual logo depois de '(€x/1 L)': ignora o preço antigo ('was') e o depósito das latas/garrafas."""
+    tail = re.split(r"\(", tail[:80])[0]
+    found = []
+    for m in re.finditer(r"(\+\s*)?€\s?(\d+(?:\.\d+)?)(\s*(?:deposit|was))?", tail, re.I):
+        before = tail[max(0, m.start() - 8):m.start()].lower()
+        if m.group(1) or "deposit" in (m.group(3) or "").lower() or "plus" in before:
+            continue
+        found.append((float(m.group(2)), "was" in before or "was" in (m.group(3) or "").lower()))
+    now = [v for v, was in found if not was]
+    if now:
+        return now[0]
+    return min((v for v, _ in found), default=None)
+
+
+def _aldi_item(store, cat, seg, per_raw, n, unit, price, seen):
+    seg = re.sub(r"(?i)€\s?\d+(?:\.\d+)?|\bplus\b|\bdeposit\b|\badd to (trolley|basket)\b|\bwas\b|\bsave\b|\bnew\b", " ", seg)
+    name = " ".join(_drop_repeat(seg.split()[-14:])).strip(" ,-")
+    if len(name) < 4 or per_raw <= 0 or n <= 0 or price <= 0:
+        return None
+    base, factor = ALDI_TO_BASE[unit]
+    per = round(per_raw / (n * factor), 4)           # preço por litro ou por kg
+    if base == "L" and cat == "beer" and NOT_BEER_RE.search(name):
+        return None
+    if (name, price) in seen:
+        return None
+    seen.add((name, price))
+    return {"store": store, "name": name, "price": price, "qty": round(price / per, 4), "per": per,
+            "image": None, "cat": cat, "unit": base}
+
+
+def parse_aldi_cards(store, cards, cat):
+    """cards = [{text, img}], um por produto, lidos da estrutura da página."""
+    out, seen = [], set()
+    for c in cards:
+        flat = re.sub(r"\s+", " ", c.get("text", ""))
+        m = ALDI_RE.search(flat)
+        if not m:
+            continue
+        price = aldi_price(flat[m.end():])
+        d = _aldi_item(store, cat, flat[:m.start()], float(m[1]), float(m[2]), m[3].lower(), price or 0, seen)
+        if d:
+            d["image"] = c.get("img") or None
+            out.append(d)
+    return out
+
+
+def parse_aldi_text(store, text, cat):
+    """Reserva: lê o texto corrido da página inteira quando os cartões não são achados."""
+    flat = re.sub(r"\s+", " ", text)
+    out, seen, pos = [], set(), 0
+    for m in ALDI_RE.finditer(flat):
+        price = aldi_price(flat[m.end():])
+        d = _aldi_item(store, cat, flat[pos:m.start()], float(m[1]), float(m[2]), m[3].lower(), price or 0, seen)
+        pos = m.end()
+        if d:
+            out.append(d)
+    return out
+
+
+# Aldi: um cartão por produto = o maior bloco que ainda tem um só '(€x/1 L)'.
+ALDI_CARDS_JS = """() => {
+  const re = /\\(\\s*€\\s*[\\d.]+\\s*\\/\\s*[\\d.]+\\s*(KG|G|L|LTR|ML|CL)\\s*\\)/i;
+  const count = (t) => (t.match(/\\(\\s*€/g) || []).length;
+  const cards = [], seen = new Set();
+  for (const el of document.querySelectorAll('body *')) {
+    const t = el.innerText || '';
+    if (!re.test(t) || count(t) !== 1) continue;
+    let card = el;
+    for (let d = 0; d < 8 && card.parentElement; d++) {
+      const pt = card.parentElement.innerText || '';
+      if (count(pt) !== 1) break;
+      card = card.parentElement;
+    }
+    if (seen.has(card)) continue;
+    seen.add(card);
+    const im = card.querySelector('img');
+    const src = im ? (im.currentSrc || im.src || im.getAttribute('data-src') || '') : '';
+    cards.push({text: card.innerText || '', img: src.indexOf('http') === 0 ? src : ''});
+  }
+  return cards;
+}"""
 
 # Para cada nome, acha a primeira foto no mesmo cartão da página.
 IMG_JS = """(names) => {
@@ -229,6 +346,7 @@ async def scroll_until_stable(page, max_rounds=25):
 async def scrape_source(ctx, src, sem):
     label = f"{src['store']} · {src['cat']} ({src['url'].split('=')[-1].split('/')[-1]})"
     items, seen, error = [], set(), ""
+    last_text = ""
     async with sem:
         page = await ctx.new_page()
         try:
@@ -247,11 +365,17 @@ async def scrape_source(ctx, src, sem):
                 await page.wait_for_timeout(3000)
                 await scroll_until_stable(page, 25 if src.get("pages", 1) == 1 else 6)
                 text = await page.evaluate("document.body.innerText")
-                found = parse_shop_text(src["store"], text, src["cat"])
-                imgs = await page.evaluate(IMG_JS, [d["name"] for d in found]) if found else {}
+                last_text = text
+                if src["store"] == "Aldi":
+                    cards = await page.evaluate(ALDI_CARDS_JS)
+                    found = parse_aldi_cards(src["store"], cards, src["cat"]) or parse_aldi_text(src["store"], text, src["cat"])
+                    imgs = {}
+                else:
+                    found = parse_shop_text(src["store"], text, src["cat"])
+                    imgs = await page.evaluate(IMG_JS, [d["name"] for d in found]) if found else {}
                 gained = 0
                 for d in found:
-                    d["image"] = imgs.get(d["name"]) or None
+                    d["image"] = imgs.get(d["name"]) or d.get("image") or None
                     key = (d["name"], d["price"])
                     if key not in seen:
                         seen.add(key)
@@ -267,6 +391,10 @@ async def scrape_source(ctx, src, sem):
             await page.close()
     if not items and not error:
         error = "nenhuma oferta lida"
+        flat = re.sub(r"\s+", " ", last_text)   # mostra um trecho da página para eu ver o formato
+        i = flat.find("€")
+        a = max(0, i - 120) if i >= 0 else 0
+        error += f": «{flat[a:a + 260]}»" if flat else ": página vazia"
     for d in items:
         d["src"] = label
     return label, src, items, error
