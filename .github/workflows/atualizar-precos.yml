@@ -1,1 +1,41 @@
 
+name: Atualizar precos
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: atualizar-precos
+  cancel-in-progress: false
+
+jobs:
+  atualizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Coletar precos
+        run: python scrape.py
+
+      - name: Salvar deals.json
+        run: |
+          git config user.name "precos-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add deals.json
+          git diff --cached --quiet || git commit -m "Precos de $(date -u +%d/%m/%Y)"
+          git push
