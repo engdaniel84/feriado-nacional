@@ -94,7 +94,7 @@ NOT_MEAT_RE = re.compile(
 # Alcohol-free beer and ready-mixed cans stay in the list, but never win "best price".
 FREE_RE = re.compile(r"(?<![\d.])0([.,]0)?\s*%|\b0\.0\b|alcohol.free|non.alcoholic|\bzero\b|\bcero\b|\baf\b", re.I)
 MIXED_RE = re.compile(
-    r"tonic|\bcans?\b|\bcola\b|lemonade|soda|spritz|cocktail|pre.?mix|ginger ale|smirnoff ice|\bwkd\b|\bvk\b|"
+    r"tonic|\bcans?\b|\bcola\b|lemonade|soda|spritz|cocktail|pre.?mix|ginger ale|\bice\b|breezer|\bcrush\b|\bwkd\b|\bvk\b|"
     r"buzzball|vodka mix|mojito|daiquiri|margarita|martini|paloma|cosmopolitan|freeze|mixed fruit",
     re.I,
 )
@@ -243,7 +243,8 @@ def parse_carryout_cards(store, cards, cat):
     out = []
     for c in cards:
         name = re.sub(r"\s+", " ", (c.get("name") or "").split("|")[0]).strip()
-        words = name.split()
+        words = _drop_repeat(name.split())
+        name = " ".join(words)
         if len(words) > 1 and re.sub(r"\W", "", words[0]).lower() == re.sub(r"\W", "", words[1]).lower():
             name = " ".join(words[1:])                 # "Gordon's Gordon's Pink Gin"
         prices = [float(x) for x in EURO_RE.findall(c.get("price") or c.get("text", ""))]
@@ -263,7 +264,7 @@ ALDI_TO_BASE = {"kg": ("kg", 1.0), "g": ("kg", 0.001), "l": ("L", 1.0), "ltr": (
 
 def _drop_repeat(words):
     """Aldi repeats the title on the card ('GUINNESS Guinness 8 Pack'): drops the repetition."""
-    low = [w.lower() for w in words]
+    low = [unicodedata.normalize("NFKD", w).encode("ascii", "ignore").decode().lower() for w in words]
     for k in range(min(5, len(words) - 1), 0, -1):
         for i in range(k, len(words) - k + 1):
             if low[i:i + k] == low[:k]:
@@ -343,7 +344,7 @@ def parse_aldi_text(store, text, cat):
 
 # Finds the real product photo inside a card. Skips placeholders, icons and badges.
 PIC_JS = """
-  const BAD = /missing|placeholder|loading|spinner|sprite|blank|\\/icons?\\/|badge|logo|\\.svg(\\?|$)/i;
+  const BAD = /missing|fallback|placeholder|loading|spinner|sprite|blank|\\/icons?\\/|badge|logo|\\.svg(\\?|$)/i;
   const squash = (t) => (t || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const good = (u) => {
     if (!u) return '';
@@ -395,7 +396,9 @@ ALDI_CARDS_JS = "() => {" + PIC_JS + """
 ARTICLE_JS = "() => {" + PIC_JS + """
   return Array.from(document.querySelectorAll('article, [role=article]')).map((c) => {
     const h = c.querySelector('h3'), p = c.querySelector('h4'), a = c.querySelector('a[href*="/p/"], a[href*="/product/"]');
-    const name = h ? (h.innerText || '').replace(/\\s+/g, ' ').replace(/open product description/i, '').trim() : '';
+    // Brand and product sit in separate elements: join them with a space ("Heineken" + "Lager").
+    const bits = []; if (h) { const w = document.createTreeWalker(h, NodeFilter.SHOW_TEXT); while (w.nextNode()) bits.push(w.currentNode.data); }
+    const name = h ? bits.join(' ').replace(/\\s+/g, ' ').replace(/open product description/i, '').trim() : '';
     return {text: c.innerText || '', name: name, price: p ? p.innerText : '', img: pic(c, name), url: a ? a.href : ''};
   });
 }"""
@@ -551,7 +554,7 @@ async def scrape_source(ctx, src, sem, refused):
                     for d in found:
                         d["image"] = imgs.get(d["name"])
                 for d in found:
-                    key = (d["name"], d["price"])
+                    key = d["url"] if store == "Carry Out" and d.get("url") else (d["name"], d["price"])
                     if key not in seen:
                         seen.add(key)
                         items.append(d)
@@ -563,6 +566,9 @@ async def scrape_source(ctx, src, sem, refused):
                     if m and int(m.group(1)) <= 30 * n:
                         break
                 if store == "Carry Out":
+                    m = re.search(r"\((\d+) items\)|\b(\d+) items\b(?! - )", text)
+                    if m and int(m.group(1) or m.group(2)) <= 240 * n:
+                        break
                     url = await page.evaluate(
                         "(n) => { const a = Array.from(document.querySelectorAll('a[href]'))"
                         ".find((x) => new RegExp('/page_' + n + '(/|$)').test(x.getAttribute('href')));"
@@ -758,7 +764,7 @@ def main():
 
     # A photo seen before is kept if today's page did not give one.
     photos = {(d["store"], d["name"]): d["image"] for d in previous
-              if d.get("image") and "missing" not in d["image"] and ".svg" not in d["image"]}
+              if d.get("image") and "missing" not in d["image"] and "allback" not in d["image"] and ".svg" not in d["image"]}
     items, seen, info = [], set(), []
     for label, src, got, error in results:
         stale = False
